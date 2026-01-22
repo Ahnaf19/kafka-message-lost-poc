@@ -7,7 +7,7 @@
 cd submodule/maveric_platform_rapp/poc/auto_recovery
 ./scripts/setup.sh
 
-# 2. Start services (Approach 3 by default)
+# 2. Start services (Approach 1 - manual commit)
 docker-compose up -d
 
 # 3. Wait for services to be ready (~30 seconds)
@@ -15,8 +15,9 @@ docker-compose logs -f api
 # Wait until you see: "✅ POC API ready!"
 # Press Ctrl+C to exit logs
 
-# 4. Run comprehensive tests
-./scripts/run_all_tests.sh approach3
+# 4. Run G1 demonstration tests
+./scripts/test_crash_baseline.sh   # Shows the bug
+./scripts/test_crash_approach1.sh  # Shows the fix
 
 # 5. View results
 ./scripts/check_status.sh
@@ -24,68 +25,19 @@ docker-compose logs -f api
 
 ## What Just Happened?
 
-The test suite submitted 5 jobs:
-1. **Normal job** (20s) → ✅ Completed successfully
-2. **Error job** (crashes) → ✅ Marked failed (deterministic)
-3. **Hang job** (infinite loop) → ✅ Detected by monitor after timeout
-4. **3 concurrent jobs** → ✅ All processed successfully
+### Test 1: Baseline (Bug Reproduction)
 
-## Compare Approaches
+- Worker with auto-commit enabled
+- Job submitted → auto-commit fires → worker crashes
+- Result: ❌ Job stuck in 'training' forever (message lost)
 
-### Test Baseline (reproduces the problem)
+### Test 2: Approach 1 (Fix Validation)
 
-```bash
-# Edit docker-compose.yml
-# Uncomment: worker-baseline
-# Comment: worker-approach3, monitor
+- Worker with manual commit (auto-commit disabled)
+- Job submitted → worker crashes before commit
+- Result: ✅ Message redelivered → job completes successfully
 
-docker-compose up -d
-./scripts/run_all_tests.sh baseline
-
-# Expected results (run_all_tests):
-# - Normal: ✅ Works
-# - Error: ✅ Marks failed (auto-commit still on)
-# - Hang: ❌ Stuck in 'training'
-#
-# To reproduce auto-commit loss (auto-commit interval is 5s by default):
-# 1) Submit a normal job
-# 2) Wait a few seconds
-#    (watch logs for "Committed offsets snapshot" to confirm commit)
-# 3) Kill the baseline worker with ./scripts/simulate_crash.sh poc-worker-baseline
-# Result: job stays in 'training' (message already committed)
-```
-
-### Test Approach 1 (manual commit only)
-
-```bash
-# Edit docker-compose.yml
-# Uncomment: worker-approach1
-# Comment: worker-baseline, worker-approach3, monitor
-
-docker-compose up -d
-./scripts/run_all_tests.sh approach1
-
-# Expected results:
-# - Normal: ✅ Works
-# - Error: ✅ Failed (deterministic)
-# - Hang: ❌ Stuck in 'training' (no timeout detection)
-```
-
-### Test Approach 3 (hybrid - recommended)
-
-```bash
-# Edit docker-compose.yml
-# Uncomment: worker-approach3, monitor
-# Comment: worker-baseline, worker-approach1
-
-docker-compose up -d
-./scripts/run_all_tests.sh approach3
-
-# Expected results:
-# - Normal: ✅ Works
-# - Error: ✅ Failed (deterministic)
-# - Hang: ✅ Detected by monitor
-```
+---
 
 ## Manual Testing
 
@@ -93,32 +45,95 @@ docker-compose up -d
 
 ```bash
 # Normal job (30 seconds)
-./scripts/test_normal.sh
+curl -X POST http://localhost:8002/train \
+  -H "Content-Type: application/json" \
+  -d '{"duration_seconds": 30, "mode": "normal", "approach": "approach1"}'
 
-# Hang job (will get stuck, detected after ~2min)
-./scripts/test_hang.sh
+# Error job (deterministic failure)
+curl -X POST http://localhost:8002/train \
+  -H "Content-Type: application/json" \
+  -d '{"duration_seconds": 10, "mode": "error", "approach": "approach1"}'
 
-# Error job (crashes, retried automatically)
-./scripts/test_error.sh
+# Hang job (infinite loop - will get stuck)
+curl -X POST http://localhost:8002/train \
+  -H "Content-Type: application/json" \
+  -d '{"duration_seconds": 30, "mode": "hang", "approach": "approach1"}'
+```
+
+### Check Job Status
+
+```bash
+# Get job_id from response above, then:
+curl http://localhost:8002/status/{job_id} | jq
+
+# Check all jobs
+./scripts/check_status.sh
 ```
 
 ### Simulate Worker Crash
 
 ```bash
 # 1. Submit a job
-./scripts/test_normal.sh
+curl -X POST http://localhost:8002/train \
+  -H "Content-Type: application/json" \
+  -d '{"duration_seconds": 30, "mode": "normal", "approach": "approach1"}'
 
-# 2. Kill worker immediately
-./scripts/simulate_crash.sh poc-worker-approach3
+# 2. Wait a few seconds for training to start
+sleep 5
 
-# 3. Restart worker
-docker-compose up -d worker-approach3
+# 3. Kill worker (simulate crash)
+docker kill poc-worker-approach1
 
-# 4. Check if job recovered
-./scripts/check_status.sh
+# 4. Check job status (should be 'training')
+curl http://localhost:8002/status/{job_id} | jq
 
-# Expected: Job retried and completed (Approach 1/3)
+# 5. Restart worker
+docker-compose up -d worker-approach1
+
+# 6. Wait and check again (should complete)
+sleep 35
+curl http://localhost:8002/status/{job_id} | jq
+
+# Expected: Job status changes to 'completed' ✅
 ```
+
+---
+
+## Switching Between Approaches
+
+### Test Baseline (Auto-Commit - Broken)
+
+```bash
+# Edit docker-compose.yml:
+# - Uncomment: worker-baseline
+# - Comment: worker-approach1
+
+docker-compose down
+docker-compose up -d
+
+# Run baseline test
+./scripts/test_crash_baseline.sh
+
+# Expected: Job stuck in 'training' ❌
+```
+
+### Test Approach 1 (Manual Commit - Fixed)
+
+```bash
+# Edit docker-compose.yml:
+# - Uncomment: worker-approach1
+# - Comment: worker-baseline
+
+docker-compose down
+docker-compose up -d
+
+# Run approach1 test
+./scripts/test_crash_approach1.sh
+
+# Expected: Job completes successfully ✅
+```
+
+---
 
 ## View Logs
 
@@ -126,11 +141,11 @@ docker-compose up -d worker-approach3
 # API logs
 docker-compose logs -f api
 
-# Worker logs
-docker-compose logs -f worker-approach3
+# Worker logs (approach1)
+docker-compose logs -f worker-approach1
 
-# Monitor logs (Approach 3 only)
-docker-compose logs -f monitor
+# Worker logs (baseline)
+docker-compose logs -f worker-baseline
 
 # Kafka logs
 docker-compose logs -f kafka
@@ -139,6 +154,8 @@ docker-compose logs -f kafka
 docker-compose logs -f
 ```
 
+---
+
 ## Check Database
 
 ```bash
@@ -146,33 +163,49 @@ docker-compose logs -f
 sqlite3 data/db.sqlite
 
 # View all jobs
-SELECT id, status, mode, approach, created_at
+SELECT id, status, mode, approach, worker_id, created_at
 FROM training_jobs
 ORDER BY created_at DESC
 LIMIT 10;
 
 # Check for stuck jobs
-SELECT id, status, mode,
+SELECT id, status, mode, approach,
        (julianday('now') - julianday(started_at)) * 24 * 60 as minutes_stuck
 FROM training_jobs
 WHERE status = 'training';
+
+# Compare recovery rates
+SELECT approach,
+       COUNT(*) as total_jobs,
+       SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed,
+       SUM(CASE WHEN status = 'training' THEN 1 ELSE 0 END) as stuck,
+       ROUND(100.0 * SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) / COUNT(*), 1) as recovery_rate
+FROM training_jobs
+GROUP BY approach;
 
 # Exit SQLite
 .quit
 ```
 
-## Expected Results Summary
+---
 
-| Scenario | Baseline | Approach 1 | Approach 3 |
-|----------|----------|------------|------------|
-| Normal | ✅ | ✅ | ✅ |
-| Crash | ❌ Stuck | ✅ Recovered | ✅ Recovered |
-| Hang | ❌ Stuck | ❌ Stuck | ✅ Detected |
-| **Coverage** | **20%** | **80%** | **100%** |
+## Expected Results
+
+| Scenario             | Baseline (Auto-Commit) | Approach 1 (Manual Commit) |
+| -------------------- | ---------------------- | -------------------------- |
+| Normal completion    | ✅ Works               | ✅ Works                   |
+| Worker crash         | ❌ Stuck forever       | ✅ Recovered               |
+| Application error    | ✅ Marks failed        | ✅ Marks failed            |
+| Infinite loop (hang) | ❌ Stuck forever       | ❌ Stuck forever\*         |
+
+\* Manual commit alone cannot detect hung jobs - this would require timeout monitoring (future work)
+
+---
 
 ## Troubleshooting
 
 ### Services won't start
+
 ```bash
 docker-compose down
 docker-compose build --no-cache
@@ -180,27 +213,51 @@ docker-compose up -d
 ```
 
 ### API not responding
+
 ```bash
 # Check if API is ready
 curl http://localhost:8002/
+
+# Check API logs
+docker-compose logs api
 ```
 
 ### Jobs not processing
+
 ```bash
 # Check worker logs
-docker-compose logs worker-approach3
+docker-compose logs worker-approach1
+
+# Check if worker is running
+docker ps | grep worker
 
 # Check Kafka connection
 docker exec -it poc-kafka kafka-topics --list --bootstrap-server localhost:9092
 ```
 
 ### Database errors
+
 ```bash
 # Stop services and remove locks
 docker-compose down
 rm -f data/db.sqlite-shm data/db.sqlite-wal
 docker-compose up -d
 ```
+
+### Kafka connection issues
+
+```bash
+# Wait for Kafka to be ready (~30 seconds)
+docker-compose logs -f kafka
+# Look for: "started (kafka.server.KafkaServer)"
+
+# Check if topic exists
+docker exec -it poc-kafka kafka-topics --describe \
+  --bootstrap-server localhost:9092 \
+  --topic training-jobs
+```
+
+---
 
 ## Cleanup
 
@@ -211,39 +268,58 @@ docker-compose down
 # Remove all data (fresh start)
 rm -rf data/ results/
 docker-compose down -v
+
+# Remove Docker images (optional)
+docker-compose down --rmi all
 ```
+
+---
+
+## Architecture Overview
+
+```
+┌─────────────────────────────────────────────────────┐
+│                   POC Components                    │
+├─────────────────────────────────────────────────────┤
+│                                                     │
+│  ┌──────────┐      ┌────────────┐      ┌────────┐   │
+│  │   API    │─────▶│   Kafka    │─────▶│ Worker │   │
+│  │(FastAPI) │      │   Topic    │      │(1 of 2)│   │
+│  └──────────┘      └────────────┘      │        │   │
+│       │                                │- Base  │   │
+│       │                                │- App1  │   │
+│       ▼                                └────────┘   │
+│  ┌──────────┐                               │       │
+│  │  SQLite  │◀──────────────────────────────┘       │
+│  │ Database │                                       │
+│  └──────────┘                                       │
+│                                                     │
+└─────────────────────────────────────────────────────┘
+```
+
+**Components:**
+
+- **API** (FastAPI): Submits training jobs to Kafka
+- **Kafka**: Message queue with 1 partition
+- **SQLite**: Job status tracking
+- **Worker Baseline**: Auto-commit enabled (reproduces bug)
+- **Worker Approach1**: Manual commit (fixes crash scenarios)
+- **Training Simulator**: Simulates normal/error/hang modes
+
+---
 
 ## Next Steps
 
-1. ✅ Run tests for all three approaches
-2. ✅ Compare results (recovery rate, MTTD, MTTR)
-3. ✅ Document findings
-4. ➡️ Choose approach for production (recommend: Approach 3)
-5. ➡️ Implement in production rApp code
+1. ✅ Run both tests (baseline + approach1)
+2. ✅ Compare results (recovery rate)
+3. ✅ Verify manual commit prevents message loss
+4. ➡️ Apply manual commit to production rApp worker
+5. ➡️ Consider timeout monitoring for hung jobs (future work)
 
-## Architecture Diagram
-
-```
-User → API → Kafka Topic → Worker → SQLite
-                              ↓
-                         Training Simulator
-                         (normal/hang/error)
-
-Monitor (Approach 3) → Checks timeout_at every 30s → Marks timed_out jobs
-```
-
-## Key Files
-
-- `app/main.py` - FastAPI endpoints
-- `app/worker_*.py` - Three worker implementations
-- `app/monitor.py` - Timeout monitor (Approach 3)
-- `app/simulator.py` - Training simulator
-- `docker-compose.yml` - Service configuration
-- `scripts/` - Test and helper scripts
+---
 
 ## Reference Documentation
 
-See planning docs for detailed approach analysis:
-- `confidential_docs/planning/rapp_7_trainer_hardening/EPIC_OVERVIEW.md`
-- `confidential_docs/planning/rapp_7_trainer_hardening/auto_recovery_solutions/comparison_analysis.md`
-- `confidential_docs/planning/rapp_7_trainer_hardening/POC_IMPLEMENTATION_GUIDE.md`
+- **[G1_DEMONSTRATION.md](./G1_DEMONSTRATION.md)** - Detailed step-by-step guide
+- **[MANUAL_COMMIT_ANALYSIS.md](./MANUAL_COMMIT_ANALYSIS.md)** - Deep technical analysis
+- **[README.md](./README.md)** - Full PoC documentation
