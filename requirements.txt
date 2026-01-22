@@ -1,0 +1,19 @@
+# POC: Auto-Recovery Testing
+# Minimal dependencies for testing auto-recovery approaches
+
+# Web framework (same as production)
+fastapi==0.111.0
+uvicorn[standard]==0.30.1
+pydantic==2.8.2
+
+# Database (SQLite - built into Python, just need SQLAlchemy)
+sqlalchemy==2.0.27
+
+# Kafka (same as production)
+kafka-python==2.0.2
+
+# Logging (simpler than python-json-logger for POC)
+loguru==0.7.2
+
+# Utils
+python-dotenv==1.0.0

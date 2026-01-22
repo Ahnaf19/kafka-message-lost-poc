@@ -1,0 +1,151 @@
+# POC: Auto-Recovery Testing
+# Docker Compose setup for testing all three approaches
+
+version: '3.8'
+
+services:
+  # ============================================
+  # Infrastructure Services
+  # ============================================
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    hostname: zookeeper
+    container_name: poc-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - poc-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka
+    container_name: poc-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "9101:9101"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_CONFLUENT_SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+    networks:
+      - poc-network
+
+  # ============================================
+  # POC Application Services
+  # ============================================
+
+  api:
+    build: .
+    container_name: poc-api
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8002 --reload
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./app:/app/app
+      - ./data:/app/data  # Shared SQLite database
+    environment:
+      - DATABASE_PATH=/app/data/db.sqlite
+      - KAFKA_BROKER=kafka:29092
+      - TRAINING_TOPIC=training-jobs
+    depends_on:
+      - kafka
+    networks:
+      - poc-network
+
+  # ============================================
+  # Worker Services (Choose which to run)
+  # ============================================
+
+  # Baseline Worker - Reproduces the problem (auto-commit)
+  # Uncomment to test baseline behavior
+  # worker-baseline:
+  #   build: .
+  #   container_name: poc-worker-baseline
+  #   command: python -m app.worker_baseline
+  #   volumes:
+  #     - ./app:/app/app
+  #     - ./data:/app/data
+  #   environment:
+  #     - DATABASE_PATH=/app/data/db.sqlite
+  #     - KAFKA_BROKER=kafka:29092
+  #     - TRAINING_TOPIC=training-jobs
+  #   depends_on:
+  #     - kafka
+  #     - api
+  #   networks:
+  #     - poc-network
+
+  # Approach 1 Worker - Manual commit only (fixes crashes, not hangs)
+  # Uncomment to test Approach 1
+  worker-approach1:
+    build: .
+    container_name: poc-worker-approach1
+    command: python -m app.worker_approach1
+    volumes:
+      - ./app:/app/app
+      - ./data:/app/data
+    environment:
+      - DATABASE_PATH=/app/data/db.sqlite
+      - KAFKA_BROKER=kafka:29092
+      - TRAINING_TOPIC=training-jobs
+    depends_on:
+      - kafka
+      - api
+    networks:
+      - poc-network
+
+  # Approach 3 Worker - Hybrid (fixes both crashes and hangs)
+  # Uncomment to test Approach 3
+  # worker-approach3:
+  #   build: .
+  #   container_name: poc-worker-approach3
+  #   command: python -m app.worker_approach3
+  #   volumes:
+  #     - ./app:/app/app
+  #     - ./data:/app/data
+  #   environment:
+  #     - DATABASE_PATH=/app/data/db.sqlite
+  #     - KAFKA_BROKER=kafka:29092
+  #     - TRAINING_TOPIC=training-jobs
+  #   depends_on:
+  #     - kafka
+  #     - api
+  #   networks:
+  #     - poc-network
+
+  # Monitor Service - Required for Approach 3
+  # Detects timed out jobs every 30 seconds
+  monitor:
+    build: .
+    container_name: poc-monitor
+    command: python -m app.monitor
+    volumes:
+      - ./app:/app/app
+      - ./data:/app/data
+    environment:
+      - DATABASE_PATH=/app/data/db.sqlite
+      - MONITOR_INTERVAL_SECONDS=30
+    depends_on:
+      - kafka
+      - api
+    networks:
+      - poc-network
+
+networks:
+  poc-network:
+    driver: bridge
+
+volumes:
+  kafka-data:
+  zookeeper-data:
